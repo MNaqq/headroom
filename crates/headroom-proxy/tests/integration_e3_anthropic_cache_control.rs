@@ -1,17 +1,13 @@
 //! Integration tests for PR-E3 Anthropic cache_control auto-placement.
 //!
 //! Boots a real Rust proxy in front of a wiremock upstream and
-//! exercises the three branches of the safety contract:
+//! exercises the Phase-A safety contract:
 //!
-//! 1. **PAYG body without markers** — proxy auto-places a marker on
-//!    the last tool, upstream receives the modified body, every
-//!    other byte is preserved.
-//! 2. **PAYG body with a customer-placed marker** — proxy passes
-//!    through byte-equal (SHA-256 match) and emits an
-//!    `e3_skipped` event with `reason = "marker_present"`.
-//! 3. **Non-PAYG body** (OAuth bearer here) — proxy passes through
-//!    byte-equal and emits an `e3_skipped` event with `reason =
-//!    "auth_mode"`.
+//! `/v1/messages` is in PR-A1 passthrough lockdown, so even PAYG
+//! bodies that Phase E would normally mutate must arrive upstream
+//! byte-equal. E3 remains unit-tested in the cache-stabilization
+//! module; these integration tests pin that the proxy does not run
+//! it on `/v1/messages` during Phase A.
 //!
 //! The tracing assertions are scoped to a single test in this binary
 //! so we don't fight the global subscriber with other tests in the
@@ -54,7 +50,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 #[tokio::test]
-async fn payg_body_without_markers_gets_marker_on_last_tool() {
+async fn payg_body_without_markers_passes_through_in_phase_a() {
     let upstream = MockServer::start().await;
     let captured = mount_anthropic_capture(&upstream).await;
     let proxy = start_proxy_with(&upstream.uri(), |c| {
@@ -77,6 +73,7 @@ async fn payg_body_without_markers_gets_marker_on_last_tool() {
         "messages": [{"role": "user", "content": "hi"}],
     });
     let body = serde_json::to_vec(&payload).unwrap();
+    let body_sha = sha256_hex(&body);
 
     let resp = reqwest::Client::new()
         .post(format!("{}/v1/messages", proxy.url()))
@@ -93,47 +90,18 @@ async fn payg_body_without_markers_gets_marker_on_last_tool() {
         .unwrap()
         .clone()
         .expect("upstream captured a body");
+    let upstream_sha = sha256_hex(&upstream_received);
+    assert_eq!(
+        upstream_sha, body_sha,
+        "Phase A `/v1/messages` lockdown requires byte-equal passthrough; \
+         body sha {body_sha}, upstream sha {upstream_sha}",
+    );
+
     let upstream_parsed: serde_json::Value =
         serde_json::from_slice(&upstream_received).expect("upstream body is JSON");
-
-    // Marker landed on the LAST tool only.
-    assert_eq!(
-        upstream_parsed.pointer("/tools/2/cache_control"),
-        Some(&serde_json::json!({"type": "ephemeral"})),
-        "expected cache_control on last tool; upstream body: {upstream_parsed}",
-    );
     assert!(
-        upstream_parsed.pointer("/tools/0/cache_control").is_none(),
-        "tools[0] must NOT have cache_control",
-    );
-    assert!(
-        upstream_parsed.pointer("/tools/1/cache_control").is_none(),
-        "tools[1] must NOT have cache_control",
-    );
-
-    // Every other field is preserved exactly.
-    assert_eq!(
-        upstream_parsed.get("model"),
-        payload.get("model"),
-        "model field preserved",
-    );
-    assert_eq!(
-        upstream_parsed.get("system"),
-        payload.get("system"),
-        "system field preserved",
-    );
-    assert_eq!(
-        upstream_parsed.get("messages"),
-        payload.get("messages"),
-        "messages field preserved",
-    );
-    assert_eq!(
-        upstream_parsed.pointer("/tools/0/name"),
-        payload.pointer("/tools/0/name"),
-    );
-    assert_eq!(
-        upstream_parsed.pointer("/tools/2/name"),
-        payload.pointer("/tools/2/name"),
+        upstream_parsed.pointer("/tools/2/cache_control").is_none(),
+        "Phase A must not auto-place cache_control; upstream body: {upstream_parsed}",
     );
 
     proxy.shutdown().await;
@@ -297,9 +265,9 @@ async fn subscription_body_passes_through_byte_equal() {
     proxy.shutdown().await;
 }
 
-/// Tracing-capture test: confirm the `e3_applied` event fires with
-/// the expected fields when we auto-place a marker. Lives in its own
-/// module to scope the global subscriber installation.
+/// Tracing-capture test: confirm the Phase-A lockdown decision fires
+/// instead of an `e3_applied` mutation event. Lives in its own module
+/// to scope the global subscriber installation.
 mod tracing_capture {
     use super::*;
     use std::sync::Mutex as StdMutex;
@@ -348,7 +316,7 @@ mod tracing_capture {
     }
 
     #[tokio::test]
-    async fn payg_apply_emits_e3_applied_event() {
+    async fn payg_apply_emits_phase_a_lockdown_event() {
         let buf = buffer();
         buf.lock().unwrap().clear();
 
@@ -383,16 +351,16 @@ mod tracing_capture {
 
         let logs = String::from_utf8(buf.lock().unwrap().clone()).expect("logs are utf-8");
         assert!(
-            logs.contains("e3_applied"),
-            "expected e3_applied event in logs; got: {logs}",
+            logs.contains(r#""reason":"phase_a_messages_lockdown""#),
+            "expected Phase-A lockdown reason in logs; got: {logs}",
         );
         assert!(
-            logs.contains(r#""placed_count":1"#),
-            "expected placed_count=1 in logs; got: {logs}",
+            logs.contains(r#""decision":"passthrough""#),
+            "expected passthrough decision in logs; got: {logs}",
         );
         assert!(
-            logs.contains("tools[0]"),
-            "expected location tools[0] in logs; got: {logs}",
+            !logs.contains("e3_applied"),
+            "Phase A `/v1/messages` path must not apply E3; got: {logs}",
         );
 
         proxy.shutdown().await;

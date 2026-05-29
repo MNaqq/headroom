@@ -1,20 +1,17 @@
-//! Integration tests for PR-E2: recursive JSON Schema key sort.
+//! Integration tests for Phase A `/v1/messages` passthrough over historical
+//! schema-sort scenarios.
 //!
-//! Boots a real Rust proxy in front of a wiremock upstream. Three
-//! scenarios:
+//! Boots a real Rust proxy in front of a wiremock upstream. Phase A disables
+//! all Anthropic `/v1/messages` body mutation, including the old PR-E1/E2/E3
+//! schema and cache-marker transforms:
 //!
-//!   1. **PAYG path**: a tool's `input_schema` arrives at the upstream
-//!      with keys sorted alphabetically at every nesting level. Array
-//!      order in `oneOf` etc. is preserved.
-//!   2. **OAuth path**: schema keys pass through verbatim — bytes the
-//!      upstream sees match the bytes the client sent (SHA-256
-//!      byte-equal).
-//!   3. **PAYG, marker present**: PR-E1 (sort) is skipped, but PR-E2
-//!      still runs on the schema. Tools array preserves customer
-//!      order; schema keys are sorted.
+//!   1. **PAYG path**: a shuffled `input_schema` reaches upstream byte-equal.
+//!   2. **OAuth path**: schema keys pass through verbatim, SHA-256 byte-equal.
+//!   3. **PAYG, marker present**: marker-bearing tools still pass through
+//!      byte-equal; neither tool order nor schema key order is rewritten.
 //!
-//! The Phase A cache-safety invariant — bytes-in == bytes-out for
-//! any non-PAYG request — is the contract under test.
+//! The Phase A cache-safety invariant is bytes-in == bytes-out for
+//! `/v1/messages`, regardless of auth shape.
 
 mod common;
 
@@ -51,10 +48,9 @@ async fn mount_anthropic_capture(upstream: &MockServer) -> Arc<Mutex<Option<Vec<
 }
 
 /// PAYG: schema arrives with keys in a hash-randomized order; assert
-/// upstream sees them sorted at every nesting level. Array order in
-/// `oneOf` is preserved.
+/// upstream sees the exact original request body.
 #[tokio::test]
-async fn payg_request_with_shuffled_schema_keys_arrives_sorted() {
+async fn payg_request_with_shuffled_schema_keys_passes_through_in_phase_a() {
     let upstream = MockServer::start().await;
     let captured = mount_anthropic_capture(&upstream).await;
     let proxy = start_proxy_with(&upstream.uri(), |c| {
@@ -91,6 +87,7 @@ async fn payg_request_with_shuffled_schema_keys_arrives_sorted() {
         ],
     });
     let body = serde_json::to_vec(&payload).unwrap();
+    let body_hash = sha256_hex(&body);
     let resp = reqwest::Client::new()
         .post(format!("{}/v1/messages", proxy.url()))
         .header("x-api-key", "sk-ant-api03-abc")
@@ -106,20 +103,25 @@ async fn payg_request_with_shuffled_schema_keys_arrives_sorted() {
         .unwrap()
         .clone()
         .expect("upstream should have captured");
+    assert_eq!(
+        sha256_hex(&upstream_body),
+        body_hash,
+        "Phase A must pass PAYG schema payloads through unchanged"
+    );
     let parsed: Value = serde_json::from_slice(&upstream_body).expect("upstream body is JSON");
     let schema = &parsed["tools"][0]["input_schema"];
 
-    // Top-level: oneOf, properties, required, type (alphabetic).
+    // Top-level key order remains exactly as sent.
     let top_map = schema.as_object().unwrap();
     let top_keys: Vec<&str> = top_map.keys().map(String::as_str).collect();
-    assert_eq!(top_keys, vec!["oneOf", "properties", "required", "type"]);
+    assert_eq!(top_keys, vec!["type", "required", "properties", "oneOf"]);
 
-    // Nested properties: a_field, query, z_filter (alphabetic).
+    // Nested property order remains exactly as sent.
     let props = schema["properties"].as_object().unwrap();
     let prop_keys: Vec<&str> = props.keys().map(String::as_str).collect();
-    assert_eq!(prop_keys, vec!["a_field", "query", "z_filter"]);
+    assert_eq!(prop_keys, vec!["z_filter", "query", "a_field"]);
 
-    // oneOf array order preserved (NOT sorted).
+    // oneOf array order is also preserved.
     let one_of = schema["oneOf"].as_array().unwrap();
     let consts: Vec<&str> = one_of
         .iter()
@@ -130,7 +132,7 @@ async fn payg_request_with_shuffled_schema_keys_arrives_sorted() {
     proxy.shutdown().await;
 }
 
-/// OAuth: bytes pass through verbatim — SHA-256 byte-equal.
+/// OAuth: bytes pass through verbatim, SHA-256 byte-equal.
 #[tokio::test]
 async fn oauth_request_passes_schema_through_byte_equal() {
     let upstream = MockServer::start().await;
@@ -186,11 +188,9 @@ async fn oauth_request_passes_schema_through_byte_equal() {
     proxy.shutdown().await;
 }
 
-/// PAYG, marker present: E1 (sort) is skipped → tools array order
-/// preserved. E2 (schema sort) still runs because the marker lives on
-/// the tool object, not inside the schema.
+/// PAYG, marker present: Phase A bypasses both old E1 and E2 mutations.
 #[tokio::test]
-async fn payg_with_marker_runs_e2_but_not_e1() {
+async fn payg_with_marker_passes_through_in_phase_a() {
     let upstream = MockServer::start().await;
     let captured = mount_anthropic_capture(&upstream).await;
     let proxy = start_proxy_with(&upstream.uri(), |c| {
@@ -224,6 +224,7 @@ async fn payg_with_marker_runs_e2_but_not_e1() {
         ],
     });
     let body = serde_json::to_vec(&payload).unwrap();
+    let body_hash = sha256_hex(&body);
     let resp = reqwest::Client::new()
         .post(format!("{}/v1/messages", proxy.url()))
         .header("x-api-key", "sk-ant-api03-abc")
@@ -239,15 +240,19 @@ async fn payg_with_marker_runs_e2_but_not_e1() {
         .unwrap()
         .clone()
         .expect("upstream should have captured");
+    assert_eq!(
+        sha256_hex(&upstream_body),
+        body_hash,
+        "Phase A must pass marker-bearing PAYG requests through unchanged"
+    );
     let parsed: Value = serde_json::from_slice(&upstream_body).unwrap();
 
-    // E1 skipped: tools order preserved (zebra still first).
+    // Tools order remains exactly as sent.
     let tools = parsed["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, vec!["zebra", "apple"]);
 
-    // E2 ran: input_schema keys are sorted on every tool, including
-    // the one carrying the marker.
+    // Schema key order remains exactly as sent.
     for (i, _) in tools.iter().enumerate() {
         let schema = &parsed["tools"][i]["input_schema"];
         let keys: Vec<&str> = schema
@@ -258,8 +263,8 @@ async fn payg_with_marker_runs_e2_but_not_e1() {
             .collect();
         assert_eq!(
             keys,
-            vec!["properties", "required", "type"],
-            "schema keys must be sorted on tools[{i}]"
+            vec!["type", "required", "properties"],
+            "schema keys must remain unchanged on tools[{i}]"
         );
     }
 

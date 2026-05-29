@@ -1,21 +1,18 @@
-//! Integration tests for PR-E1: tool array deterministic sort.
+//! Integration tests for Phase A `/v1/messages` passthrough over historical
+//! tool-sort scenarios.
 //!
-//! Boots a real Rust proxy in front of a wiremock upstream and
-//! exercises the three live-zone walkers via the inbound paths the
-//! proxy actually serves. Asserts:
+//! Boots a real Rust proxy in front of a wiremock upstream and exercises the
+//! inbound paths the proxy actually serves. Phase A disables Anthropic
+//! `/v1/messages` mutation, including the old PR-E1 tool sort:
 //!
-//!   1. **PAYG path** (e.g. `x-api-key` on Anthropic): tools arrive
-//!      at the upstream sorted alphabetically, regardless of the
-//!      client's input order.
-//!   2. **Subscription path** (UA prefix `claude-cli/...`): tools
-//!      pass through verbatim — bytes the upstream sees match the
-//!      bytes the client sent (asserted via SHA-256 byte-equality).
-//!   3. **Customer-marker path** (PAYG, but at least one tool already
-//!      carries `cache_control`): tools pass through verbatim — the
-//!      sort is gated off so the customer's intentional layout wins.
+//!   1. **PAYG path** (`x-api-key` on Anthropic): tools pass through verbatim.
+//!   2. **Subscription path** (`claude-cli/...` UA): tools pass through
+//!      verbatim, SHA-256 byte-equal.
+//!   3. **Customer-marker path**: tools pass through verbatim, SHA-256
+//!      byte-equal.
 //!
-//! The Phase A cache-safety invariant — the proxy NEVER mutates
-//! request bytes when a gate skips — is the contract under test.
+//! The Phase A cache-safety invariant is that the proxy never mutates
+//! `/v1/messages` request bytes.
 
 mod common;
 
@@ -54,9 +51,9 @@ async fn mount_anthropic_capture(upstream: &MockServer) -> Arc<Mutex<Option<Vec<
 }
 
 /// PAYG: send tools in reverse alphabetical order, expect upstream to
-/// receive them sorted by `name`.
+/// receive the exact original request body.
 #[tokio::test]
-async fn payg_request_with_unsorted_tools_is_sorted_at_upstream() {
+async fn payg_request_with_unsorted_tools_passes_through_in_phase_a() {
     let upstream = MockServer::start().await;
     let captured = mount_anthropic_capture(&upstream).await;
     let proxy = start_proxy_with(&upstream.uri(), |c| {
@@ -76,6 +73,7 @@ async fn payg_request_with_unsorted_tools_is_sorted_at_upstream() {
         ],
     });
     let body = serde_json::to_vec(&payload).unwrap();
+    let body_hash = sha256_hex(&body);
     let resp = reqwest::Client::new()
         .post(format!("{}/v1/messages", proxy.url()))
         // PAYG signal: x-api-key header (Anthropic API-key style).
@@ -92,6 +90,11 @@ async fn payg_request_with_unsorted_tools_is_sorted_at_upstream() {
         .unwrap()
         .clone()
         .expect("upstream should have captured");
+    assert_eq!(
+        sha256_hex(&upstream_body),
+        body_hash,
+        "Phase A must pass PAYG tool payloads through unchanged"
+    );
     let parsed: Value = serde_json::from_slice(&upstream_body).expect("upstream body is JSON");
     let tools = parsed.get("tools").and_then(Value::as_array).unwrap();
     let names: Vec<&str> = tools
@@ -100,14 +103,14 @@ async fn payg_request_with_unsorted_tools_is_sorted_at_upstream() {
         .collect();
     assert_eq!(
         names,
-        vec!["apple", "mango", "zebra"],
-        "PAYG path must deliver tools to upstream sorted alphabetically by name",
+        vec!["zebra", "apple", "mango"],
+        "Phase A must preserve client tool order on PAYG Anthropic messages",
     );
 
     proxy.shutdown().await;
 }
 
-/// Subscription: same body shape but with a `claude-cli/...` UA →
+/// Subscription: same body shape but with a `claude-cli/...` UA.
 /// proxy must NOT mutate. Upstream-received bytes must be byte-equal
 /// to client-sent bytes (SHA-256 match).
 #[tokio::test]
@@ -158,7 +161,7 @@ async fn subscription_request_passes_tools_through_byte_equal() {
     proxy.shutdown().await;
 }
 
-/// PAYG, but customer placed `cache_control` on a tool → sort is
+/// PAYG, but customer placed `cache_control` on a tool. Sort is
 /// skipped; bytes pass through verbatim.
 #[tokio::test]
 async fn payg_with_marker_passes_tools_through_byte_equal() {
@@ -207,7 +210,7 @@ async fn payg_with_marker_passes_tools_through_byte_equal() {
 }
 
 /// OAuth: same body shape but with a `Bearer sk-ant-oat-...` token
-/// (no claude-cli UA prefix → classified OAuth, not Subscription).
+/// (no claude-cli UA prefix, classified OAuth, not Subscription).
 /// Tools pass through verbatim.
 #[tokio::test]
 async fn oauth_request_passes_tools_through_byte_equal() {

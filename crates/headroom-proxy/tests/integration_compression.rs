@@ -43,8 +43,8 @@
 //!   thinking block + signature.
 //! - `passthrough_preserves_redacted_thinking_data` — redacted
 //!   thinking data field.
-//! - `passthrough_recorded_fixture_byte_equal_sha256` — the recorded
-//!   production-shaped fixture.
+//! - `compression_on_message_passes_body_unchanged_sha256` — the
+//!   recorded production-shaped fixture.
 
 mod common;
 
@@ -326,14 +326,10 @@ async fn passthrough_mode_off_byte_equal_sha256() {
 
 #[tokio::test]
 async fn passthrough_mode_live_zone_currently_passthrough_byte_equal_sha256() {
-    // PR-B2: live-zone dispatcher is wired but every per-type
-    // compressor is still a no-op skeleton, so the proxy forwards
-    // the buffered body byte-equal. This test pins the cache-safety
-    // invariant for the live-zone path through the B2 → B3 → B4 →
-    // B7 transitions: no-op compressors must never mutate bytes.
-    // PR-B3+ replaces this guarantee with the per-type compressor
-    // contract (compress only the live zone; bytes outside the
-    // live zone byte-equal).
+    // PR-A1 lockdown: even when `CompressionMode::LiveZone` is set,
+    // the `/v1/messages` proxy path must bypass the dispatcher and
+    // forward the buffered body byte-equal. Compression returns only
+    // after the realignment reintroduces a cache-safe live-zone path.
     let upstream = MockServer::start().await;
     let captured = mount_anthropic_capture(&upstream).await;
     let proxy = start_proxy_with(&upstream.uri(), |c| {
@@ -507,7 +503,7 @@ async fn passthrough_preserves_redacted_thinking_data() {
 }
 
 #[tokio::test]
-async fn passthrough_recorded_fixture_byte_equal_sha256() {
+async fn compression_on_message_passes_body_unchanged_sha256() {
     // The "real-shape" fixture: system as block list with
     // cache_control, tools with non-trivial JSON Schema (nested
     // properties + definitions), messages with text + thinking +
@@ -649,18 +645,16 @@ mod tracing_capture {
 
         let logs = String::from_utf8(buf.lock().unwrap().clone()).expect("logs are utf-8");
 
-        // PR-B3: live-zone dispatcher logs `decision="no_change"`
-        // with `reason="no_block_compressed"` when the live zone
-        // had no compressible blocks (or every compressor declined
-        // / produced larger output). The `decision="compressed"`
-        // path is exercised by
-        // `crates/headroom-core/tests/live_zone_dispatch.rs`.
+        // PR-A1: `/v1/messages` never calls the live-zone
+        // dispatcher. The proxy logs a passthrough decision with a
+        // Phase-A lockdown reason and forwards the original body
+        // bytes unchanged.
         assert!(
-            logs.contains(r#""decision":"no_change""#),
+            logs.contains(r#""decision":"passthrough""#),
             "decision field missing or wrong; logs: {logs}",
         );
         assert!(
-            logs.contains(r#""reason":"no_block_compressed""#),
+            logs.contains(r#""reason":"phase_a_messages_lockdown""#),
             "reason field missing or wrong; logs: {logs}",
         );
         assert!(
@@ -671,21 +665,9 @@ mod tracing_capture {
             logs.contains(r#""body_bytes":"#),
             "body_bytes field missing; logs: {logs}",
         );
-        // The dispatcher exposes the manifest contract (frozen
-        // floor + messages_total + live_zone block counts) on
-        // every log line so operators can see why a request did
-        // or didn't compress without enabling debug logging.
         assert!(
-            logs.contains(r#""frozen_message_count":"#),
-            "frozen_message_count field missing; logs: {logs}",
-        );
-        assert!(
-            logs.contains(r#""messages_total":"#),
-            "messages_total field missing; logs: {logs}",
-        );
-        assert!(
-            logs.contains(r#""live_zone_blocks":"#),
-            "live_zone_blocks field missing; logs: {logs}",
+            logs.contains(r#""path":"/v1/messages""#),
+            "path field missing or wrong; logs: {logs}",
         );
         // The "reserved for Phase B" warning that PR-A1 emitted
         // is intentionally gone post-PR-B2. Lock it out so a

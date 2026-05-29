@@ -679,17 +679,25 @@ pub(crate) async fn forward_http(
         }
         let outcome = match endpoint {
             compression::CompressibleEndpoint::AnthropicMessages => {
-                // PR-E3: thread the F1-classified auth_mode into the
-                // dispatcher so cache_control auto-placement gates on
-                // PAYG only. Pulled from request extensions where it
-                // was stashed at request entry (line ~325 above).
-                compression::compress_anthropic_request(
-                    &buffered,
-                    state.config.compression_mode,
-                    state.config.cache_control_auto_frozen,
-                    auth_mode,
-                    &request_id,
-                )
+                // PR-A1 lockdown: `/v1/messages` is byte-faithful
+                // passthrough. The current codebase has later
+                // live-zone/Phase-E compression machinery available,
+                // but this endpoint must not invoke it until the
+                // cache-safety realignment explicitly re-enables a
+                // live-zone-only path. Forward the original buffered
+                // bytes unchanged.
+                tracing::info!(
+                    event = "compression_decision",
+                    request_id = %request_id,
+                    path = "/v1/messages",
+                    method = "POST",
+                    compression_mode = state.config.compression_mode.as_str(),
+                    decision = "passthrough",
+                    reason = "phase_a_messages_lockdown",
+                    body_bytes = buffered.len(),
+                    "anthropic messages compression disabled by Phase A lockdown"
+                );
+                compression::Outcome::NoCompression
             }
             compression::CompressibleEndpoint::OpenAiChatCompletions => {
                 let skip = compression::should_skip_compression(&buffered);
